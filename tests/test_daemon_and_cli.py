@@ -1,0 +1,103 @@
+"""CLI and background daemon lifecycle tests."""
+
+from __future__ import annotations
+
+import socket
+
+import httpx
+from typer.testing import CliRunner
+
+from modeldrive.cli import app
+from modeldrive.daemon import (
+    get_server_status,
+    is_process_running,
+    notify_reload_if_running,
+    start_background_server,
+    stop_background_server,
+)
+
+runner = CliRunner()
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_cli_provider_alias_config_and_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("MODELDRIVE_HOME", str(tmp_path))
+
+    res = runner.invoke(app, ["init", "--defaults"])
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["provider", "list"])
+    assert res.exit_code == 0
+    assert "openai" in res.stdout
+    assert "anthropic" in res.stdout
+    assert "gemini" in res.stdout
+    assert "cerebras" in res.stdout
+    assert "nvidia" in res.stdout
+    assert "ollama" in res.stdout
+    assert "lmstudio" in res.stdout
+
+    res = runner.invoke(
+        app,
+        [
+            "provider",
+            "add",
+            "myvllm",
+            "--base-url",
+            "http://127.0.0.1:8000/v1",
+            "--protocol",
+            "openai",
+            "--no-key",
+            "--model",
+            "mistral-7b",
+        ],
+    )
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["alias", "set", "fast", "myvllm:mistral-7b"])
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["alias", "list"])
+    assert res.exit_code == 0
+    assert "myvllm:mistral-7b" in res.stdout
+
+    res = runner.invoke(app, ["config", "set", "port", "8899"])
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["env", "--shell", "bash"])
+    assert res.exit_code == 0
+    assert "OPENAI_BASE_URL" in res.stdout
+    assert "ANTHROPIC_BASE_URL" in res.stdout
+    assert "8899" in res.stdout
+
+
+def test_background_daemon_start_health_reload_and_stop(monkeypatch, tmp_path):
+    monkeypatch.setenv("MODELDRIVE_HOME", str(tmp_path))
+    port = _free_port()
+
+    state = start_background_server(host="127.0.0.1", port=port, api_mode="all", startup_timeout=15.0)
+    try:
+        assert state.pid > 0
+        assert is_process_running(state.pid)
+
+        status = get_server_status()
+        assert status["running"] is True
+        assert status["healthy"] is True
+        assert status["port"] == port
+
+        resp = httpx.get(f"http://127.0.0.1:{port}/v1/models", timeout=3.0)
+        assert resp.status_code == 200
+        assert resp.json()["object"] == "list"
+
+        assert notify_reload_if_running() is True
+    finally:
+        was_running, prev = stop_background_server()
+        assert was_running is True
+        assert prev is not None and prev.pid == state.pid
+
+    assert not is_process_running(state.pid)
+    assert get_server_status()["running"] is False
