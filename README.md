@@ -34,7 +34,7 @@ Cross-protocol translation works in **both non-streaming and SSE streaming modes
 ## Installation
 
 ```bash
-pip install -e .
+pip install modeldrive
 ```
 
 Verify installation:
