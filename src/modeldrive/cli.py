@@ -15,10 +15,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from pydantic import ValidationError
+
 from modeldrive import __version__
 from modeldrive.config import (
     ApiMode,
     CustomProtocolConfig,
+    ModelGroupConfig,
+    ModelGroupMember,
     ProviderConfig,
     builtin_providers,
     default_config,
@@ -37,7 +41,7 @@ from modeldrive.daemon import (
     stop_background_server,
 )
 from modeldrive.providers import ProviderClient
-from modeldrive.router import find_provider
+from modeldrive.router import RoutingError, find_group, find_provider, resolve_model
 from modeldrive.server import create_app
 
 console = Console()
@@ -52,10 +56,12 @@ app = typer.Typer(
 
 provider_app = typer.Typer(help="Manage upstream AI providers (OpenAI, Anthropic, Gemini, Grok, Ollama, custom, ...).")
 alias_app = typer.Typer(help="Manage short aliases for provider:model identifiers.")
+group_app = typer.Typer(help="Manage priority-ordered model groups with automatic failover (min 2 models).")
 config_app = typer.Typer(help="Inspect and modify Modeldrive configuration.")
 
 app.add_typer(provider_app, name="provider")
 app.add_typer(alias_app, name="alias")
+app.add_typer(group_app, name="group")
 app.add_typer(config_app, name="config")
 
 
@@ -89,7 +95,7 @@ def _print_endpoints_panel(base_url: str, api_mode: str, custom_prefix: str = "/
     if api_mode in ("all", "anthropic"):
         lines.append(f"[bold]Anthropic API:[/bold] {base_url}     (/v1/messages, /v1/messages/count_tokens)")
     if api_mode in ("all", "custom"):
-        lines.append(f"[bold]Custom API:[/bold]    {base_url}{prefix}  (/chat, /models, /providers, /status, /reload)")
+        lines.append(f"[bold]Custom API:[/bold]    {base_url}{prefix}  (/chat, /models, /providers, /groups, /status, /reload)")
     lines.append("")
     lines.append("[dim]Model format: provider:model  (e.g. openai:gpt-4o, claude:claude-sonnet-4-5, gemini:gemini-2.5-flash, ollama:llama3.2)[/dim]")
     console.print(Panel("\n".join(lines), title="Modeldrive Gateway", border_style="cyan"))
@@ -681,6 +687,23 @@ def cmd_models(
             table.add_row(f"{alias_name} -> {target}", "alias", "-", "[green]yes[/green]")
             count += 1
 
+    if cfg.groups and not provider:
+        for group_name, group in sorted(cfg.groups.items()):
+            ordered = group.ordered_models()
+            chain = " > ".join(f"{e.model}(p={e.priority})" for e in ordered)
+            any_ready = False
+            for e in ordered:
+                try:
+                    r = resolve_model(e.model, cfg)
+                    if r.provider.has_credentials():
+                        any_ready = True
+                        break
+                except RoutingError:
+                    continue
+            ready_str = "[green]yes[/green]" if any_ready else "[yellow]no[/yellow]"
+            table.add_row(f"{group_name} [{chain}]", "group", "failover", ready_str)
+            count += 1
+
     console.print(table)
     if count == 0:
         console.print("[dim]Tip: run `modeldrive models --refresh` to discover models from local Ollama/LM Studio or configured cloud APIs.[/dim]")
@@ -704,14 +727,20 @@ def cmd_alias_list() -> None:
 @alias_app.command("set")
 def cmd_alias_set(
     alias: Annotated[str, typer.Argument(help="Short alias name (e.g. fast, smart, local).")],
-    target: Annotated[str, typer.Argument(help="Target model in `provider:model` format.")],
+    target: Annotated[str, typer.Argument(help="Target model in `provider:model` format (or a model group).")],
 ) -> None:
     """Create or update a short model alias."""
     cfg = ensure_config()
-    cfg.aliases[alias.strip()] = target.strip()
+    name = alias.strip()
+    if find_group(name, cfg) is not None:
+        err_console.print(
+            f"[red]Cannot create alias '{name}': a model group with that name already exists.[/red]"
+        )
+        raise typer.Exit(1)
+    cfg.aliases[name] = target.strip()
     save_config(cfg)
     notify_reload_if_running(cfg)
-    console.print(f"[green]Alias '{alias.strip()}' -> '{target.strip()}' saved.[/green]")
+    console.print(f"[green]Alias '{name}' -> '{target.strip()}' saved.[/green]")
 
 
 @alias_app.command("remove")
@@ -725,6 +754,286 @@ def cmd_alias_remove(alias: str) -> None:
     save_config(cfg)
     notify_reload_if_running(cfg)
     console.print(f"[green]Removed alias '{alias}'.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# Priority Model Groups
+# ---------------------------------------------------------------------------
+
+
+def _print_group_table(group: ModelGroupConfig, cfg) -> None:
+    table = Table(title=f"Model Group: {group.name}")
+    table.add_column("Rank", justify="right", style="dim")
+    table.add_column("Priority", justify="right", style="bold magenta")
+    table.add_column("Model", style="bold cyan")
+    table.add_column("Provider")
+    table.add_column("Status")
+
+    for idx, entry in enumerate(group.ordered_models(), start=1):
+        try:
+            route = resolve_model(entry.model, cfg)
+            prov_name = route.provider.name
+            if route.provider.has_credentials():
+                status = "[green]ready[/green]"
+            else:
+                status = f"[yellow]missing auth ({route.provider.auth_source()})[/yellow]"
+        except RoutingError as exc:
+            prov_name = "-"
+            status = f"[red]{exc}[/red]"
+        table.add_row(str(idx), str(entry.priority), entry.model, prov_name, status)
+
+    console.print(table)
+
+
+@group_app.command("create")
+def cmd_group_create(
+    name: Annotated[str, typer.Argument(help="Group name callable as a model (e.g. smart, coding).")],
+    models: Annotated[
+        list[str],
+        typer.Argument(help="At least 2 models in `provider:model` format (highest priority first unless --priority is given)."),
+    ],
+    priority: Annotated[
+        Optional[list[int]],
+        typer.Option("--priority", "-P", help="Optional explicit priority for each model (higher number = tried first, repeatable)."),
+    ] = None,
+    description: Annotated[
+        str,
+        typer.Option("--description", "-d", help="Optional human-readable description."),
+    ] = "",
+) -> None:
+    """Create or replace a priority-ordered model group (requires at least 2 models)."""
+    cfg = ensure_config()
+    group_name = name.strip()
+
+    if group_name in cfg.aliases:
+        err_console.print(
+            f"[red]Cannot create group '{group_name}': an alias with that name already exists. "
+            f"Remove the alias first or choose another name.[/red]"
+        )
+        raise typer.Exit(1)
+
+    if len(models) < 2:
+        err_console.print("[red]A model group must contain at least 2 models.[/red]")
+        raise typer.Exit(1)
+
+    if priority is not None:
+        if len(priority) != len(models):
+            err_console.print(
+                f"[red]Provided {len(priority)} --priority values for {len(models)} models. "
+                f"Pass one --priority per model, or omit --priority for automatic descending priorities.[/red]"
+            )
+            raise typer.Exit(1)
+        priorities = list(priority)
+    else:
+        total = len(models)
+        priorities = [(total - idx) * 10 for idx in range(total)]
+
+    try:
+        entries = [
+            ModelGroupMember(model=m, priority=p)
+            for m, p in zip(models, priorities)
+        ]
+        group = ModelGroupConfig(
+            name=group_name,
+            models=entries,
+            description=description.strip(),
+        )
+    except ValidationError as exc:
+        err_console.print(f"[red]Invalid model group:[/red] {exc.errors()[0]['msg']}")
+        raise typer.Exit(1)
+
+    cfg.groups[group.name] = group
+    save_config(cfg)
+    reloaded = notify_reload_if_running(cfg)
+    suffix = " (reloaded running server)" if reloaded else ""
+    console.print(f"[green]Saved model group '{group.name}'{suffix}.[/green]")
+    _print_group_table(group, cfg)
+
+
+@group_app.command("list")
+def cmd_group_list() -> None:
+    """List all configured priority model groups."""
+    cfg = ensure_config()
+    if not cfg.groups:
+        console.print(
+            "[dim]No model groups configured. Create one with "
+            "`modeldrive group create smart anthropic:claude-opus-4-1 openai:gpt-4o`.[/dim]"
+        )
+        return
+
+    table = Table(title="Model Groups (Higher Priority Tried First)")
+    table.add_column("Group", style="bold cyan")
+    table.add_column("Priority Chain")
+    table.add_column("Description", style="dim")
+
+    for gname, group in sorted(cfg.groups.items()):
+        chain = " -> ".join(
+            f"[bold]{e.model}[/bold] [dim](p={e.priority})[/dim]"
+            for e in group.ordered_models()
+        )
+        table.add_row(gname, chain, group.description)
+
+    console.print(table)
+
+
+@group_app.command("show")
+def cmd_group_show(
+    name: Annotated[str, typer.Argument(help="Model group name.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print group configuration as JSON.")] = False,
+) -> None:
+    """Show details and priority order for a model group."""
+    cfg = ensure_config()
+    group = find_group(name, cfg)
+    if group is None:
+        err_console.print(f"[red]Model group '{name}' not found.[/red]")
+        raise typer.Exit(1)
+
+    if as_json:
+        dumped = group.model_dump(mode="json")
+        dumped["models"] = [e.model_dump(mode="json") for e in group.ordered_models()]
+        console.print_json(json.dumps(dumped))
+        return
+
+    if group.description:
+        console.print(f"[dim]{group.description}[/dim]")
+    _print_group_table(group, cfg)
+
+
+@group_app.command("add-model")
+def cmd_group_add_model(
+    name: Annotated[str, typer.Argument(help="Existing model group name.")],
+    model: Annotated[str, typer.Argument(help="Model to add in `provider:model` format.")],
+    priority: Annotated[
+        Optional[int],
+        typer.Option("--priority", "-P", help="Priority (higher = tried first). Defaults to below the current lowest."),
+    ] = None,
+) -> None:
+    """Add a model to an existing model group."""
+    cfg = ensure_config()
+    group = find_group(name, cfg)
+    if group is None:
+        err_console.print(f"[red]Model group '{name}' not found.[/red]")
+        raise typer.Exit(1)
+
+    eff_priority = (
+        priority
+        if priority is not None
+        else min(e.priority for e in group.models) - 10
+    )
+
+    try:
+        updated = ModelGroupConfig(
+            name=group.name,
+            models=[*group.models, ModelGroupMember(model=model, priority=eff_priority)],
+            description=group.description,
+        )
+    except ValidationError as exc:
+        err_console.print(f"[red]Failed to add model:[/red] {exc.errors()[0]['msg']}")
+        raise typer.Exit(1)
+
+    cfg.groups[group.name] = updated
+    save_config(cfg)
+    reloaded = notify_reload_if_running(cfg)
+    suffix = " (reloaded running server)" if reloaded else ""
+    console.print(
+        f"[green]Added '{model.strip()}' (priority {eff_priority}) to group '{group.name}'{suffix}.[/green]"
+    )
+    _print_group_table(updated, cfg)
+
+
+@group_app.command("remove-model")
+def cmd_group_remove_model(
+    name: Annotated[str, typer.Argument(help="Existing model group name.")],
+    model: Annotated[str, typer.Argument(help="Model identifier to remove from the group.")],
+) -> None:
+    """Remove a model from a group (enforces minimum of 2 models)."""
+    cfg = ensure_config()
+    group = find_group(name, cfg)
+    if group is None:
+        err_console.print(f"[red]Model group '{name}' not found.[/red]")
+        raise typer.Exit(1)
+
+    target_model = model.strip()
+    remaining = [e for e in group.models if e.model != target_model]
+    if len(remaining) == len(group.models):
+        err_console.print(f"[red]Model '{target_model}' not found in group '{group.name}'.[/red]")
+        raise typer.Exit(1)
+
+    if len(remaining) < 2:
+        err_console.print(
+            f"[red]Cannot remove '{target_model}': a model group must contain at least 2 models. "
+            f"Use `modeldrive group remove {group.name}` to delete the group instead.[/red]"
+        )
+        raise typer.Exit(1)
+
+    updated = ModelGroupConfig(
+        name=group.name,
+        models=remaining,
+        description=group.description,
+    )
+    cfg.groups[group.name] = updated
+    save_config(cfg)
+    reloaded = notify_reload_if_running(cfg)
+    suffix = " (reloaded running server)" if reloaded else ""
+    console.print(f"[green]Removed '{target_model}' from group '{group.name}'{suffix}.[/green]")
+    _print_group_table(updated, cfg)
+
+
+@group_app.command("set-priority")
+def cmd_group_set_priority(
+    name: Annotated[str, typer.Argument(help="Existing model group name.")],
+    model: Annotated[str, typer.Argument(help="Model identifier inside the group.")],
+    priority: Annotated[int, typer.Argument(help="New priority integer (higher = tried first).")],
+) -> None:
+    """Update the priority of a model within a group."""
+    cfg = ensure_config()
+    group = find_group(name, cfg)
+    if group is None:
+        err_console.print(f"[red]Model group '{name}' not found.[/red]")
+        raise typer.Exit(1)
+
+    target_model = model.strip()
+    found = False
+    new_members: list[ModelGroupMember] = []
+    for entry in group.models:
+        if entry.model == target_model:
+            new_members.append(ModelGroupMember(model=entry.model, priority=priority))
+            found = True
+        else:
+            new_members.append(entry)
+
+    if not found:
+        err_console.print(f"[red]Model '{target_model}' not found in group '{group.name}'.[/red]")
+        raise typer.Exit(1)
+
+    updated = ModelGroupConfig(
+        name=group.name,
+        models=new_members,
+        description=group.description,
+    )
+    cfg.groups[group.name] = updated
+    save_config(cfg)
+    reloaded = notify_reload_if_running(cfg)
+    suffix = " (reloaded running server)" if reloaded else ""
+    console.print(
+        f"[green]Set priority of '{target_model}' in group '{group.name}' to {priority}{suffix}.[/green]"
+    )
+    _print_group_table(updated, cfg)
+
+
+@group_app.command("remove")
+def cmd_group_remove(name: Annotated[str, typer.Argument(help="Model group name to delete.")]) -> None:
+    """Delete a model group."""
+    cfg = ensure_config()
+    group = find_group(name, cfg)
+    if group is None:
+        err_console.print(f"[red]Model group '{name}' not found.[/red]")
+        raise typer.Exit(1)
+    cfg.groups.pop(group.name, None)
+    save_config(cfg)
+    reloaded = notify_reload_if_running(cfg)
+    suffix = " (reloaded running server)" if reloaded else ""
+    console.print(f"[green]Removed model group '{group.name}'{suffix}.[/green]")
 
 
 # ---------------------------------------------------------------------------
@@ -846,7 +1155,7 @@ def _send_chat_turn(
 
 @app.command("chat")
 def cmd_chat(
-    model: Annotated[str, typer.Argument(help="Model in `provider:model` format or an alias.")],
+    model: Annotated[str, typer.Argument(help="Model in `provider:model` format, an alias, or a model group.")],
     prompt: Annotated[Optional[str], typer.Argument(help="Prompt to send. Omit to enter interactive chat mode.")] = None,
     api: Annotated[str, typer.Option("--api", help="Local API format to call: openai, anthropic, or custom.")] = "openai",
     system: Annotated[Optional[str], typer.Option("--system", "-s", help="Optional system prompt.")] = None,

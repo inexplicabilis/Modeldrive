@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 ProtocolType = Literal["openai", "anthropic", "gemini", "ollama", "custom"]
 ApiMode = Literal["all", "openai", "anthropic", "custom"]
@@ -88,6 +88,57 @@ class ServerConfig(BaseModel):
     request_timeout: float = 180.0
 
 
+class ModelGroupMember(BaseModel):
+    """A single model entry inside a priority-ordered model group."""
+
+    model: str
+    priority: int = 0
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Model reference in a model group cannot be empty.")
+        return cleaned
+
+
+class ModelGroupConfig(BaseModel):
+    """Priority-ordered failover group containing at least two models."""
+
+    name: str
+    models: list[ModelGroupMember]
+    description: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Model group name cannot be empty.")
+        if ":" in cleaned:
+            raise ValueError(
+                f"Model group name '{cleaned}' cannot contain ':' (reserved for 'provider:model' syntax)."
+            )
+        return cleaned
+
+    @field_validator("models")
+    @classmethod
+    def _validate_models(cls, value: list[ModelGroupMember]) -> list[ModelGroupMember]:
+        if len(value) < 2:
+            raise ValueError("A model group must contain at least 2 models.")
+        seen: set[str] = set()
+        for entry in value:
+            if entry.model in seen:
+                raise ValueError(f"Duplicate model '{entry.model}' in model group.")
+            seen.add(entry.model)
+        return value
+
+    def ordered_models(self) -> list[ModelGroupMember]:
+        """Return group members ordered from highest priority to lowest priority."""
+        return sorted(self.models, key=lambda entry: entry.priority, reverse=True)
+
+
 class ModeldriveConfig(BaseModel):
     """Top-level Modeldrive configuration stored on disk."""
 
@@ -95,6 +146,7 @@ class ModeldriveConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     default_provider: str = ""
     aliases: dict[str, str] = Field(default_factory=dict)
+    groups: dict[str, ModelGroupConfig] = Field(default_factory=dict)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
 
 
@@ -309,6 +361,7 @@ def default_config() -> ModeldriveConfig:
     return ModeldriveConfig(
         providers=builtin_providers(),
         aliases={},
+        groups={},
     )
 
 

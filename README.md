@@ -5,7 +5,7 @@
 It simultaneously exposes:
 - **OpenAI-compatible API** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`)
 - **Anthropic-compatible API** (`/v1/messages`, `/v1/messages/count_tokens`)
-- **Custom Modeldrive Native API** (`/api/chat`, `/api/models`, `/api/providers`, `/api/status`, `/api/reload`, `/health`)
+- **Custom Modeldrive Native API** (`/api/chat`, `/api/models`, `/api/providers`, `/api/groups`, `/api/status`, `/api/reload`, `/health`)
 
 Cross-protocol translation works in **both non-streaming and SSE streaming modes** (including tool calls): you can point an Anthropic client at Modeldrive and route to OpenAI, Gemini, Grok, Cerebras, NVIDIA NIM, Ollama, LM Studio, or your own custom HTTP API — or point any OpenAI client at Claude, Gemini, or Ollama.
 
@@ -152,6 +152,47 @@ modeldrive alias set fast cerebras:llama-3.3-70b
 modeldrive alias set local ollama:llama3.2:latest
 ```
 Now you can pass `"model": "fast"` to any local API endpoint!
+
+---
+
+## Model Groups with Priorities (Automatic Failover)
+
+Create a **model group** (minimum 2 models) with priorities so higher-priority models are tried first and lower-priority models automatically take over if a higher-priority model errors or is unavailable:
+
+```bash
+# Automatic descending priorities (first model = highest priority)
+modeldrive group create smart anthropic:claude-opus-4-1 openai:gpt-4o ollama:llama3.2
+
+# Or set explicit priority numbers (higher number = higher priority)
+modeldrive group create coding \
+  anthropic:claude-sonnet-4-5 \
+  openai:gpt-4o-mini \
+  -P 100 -P 50 \
+  --description "Primary coding model with fast fallback"
+
+# Manage existing groups
+modeldrive group list
+modeldrive group show coding
+modeldrive group add-model coding ollama:qwen2.5-coder -P 10
+modeldrive group set-priority coding openai:gpt-4o-mini 75
+modeldrive group remove-model coding ollama:qwen2.5-coder
+modeldrive group remove coding
+```
+
+Call a model group just like any normal model on `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/api/chat`, or `modeldrive chat`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="sk-modeldrive")
+resp = client.chat.completions.create(
+    model="smart",  # tries highest-priority model first, falls back on error
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(resp.choices[0].message.content)
+```
+
+Responses include `X-Modeldrive-Group`, `X-Modeldrive-Provider`, `X-Modeldrive-Upstream-Model`, and `X-Modeldrive-Fallback-Count` headers showing which model handled the request.
 
 ---
 

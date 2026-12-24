@@ -75,6 +75,86 @@ def test_cli_provider_alias_config_and_env(monkeypatch, tmp_path):
     assert "8899" in res.stdout
 
 
+def test_cli_model_groups_lifecycle(monkeypatch, tmp_path):
+    monkeypatch.setenv("MODELDRIVE_HOME", str(tmp_path))
+
+    res = runner.invoke(app, ["init", "--defaults"])
+    assert res.exit_code == 0
+
+    # Creating a group with fewer than 2 models fails
+    res = runner.invoke(app, ["group", "create", "too-small", "openai:gpt-4o"])
+    assert res.exit_code != 0
+
+    # Creating a group with mismatched --priority count fails
+    res = runner.invoke(
+        app,
+        ["group", "create", "badprio", "openai:gpt-4o", "openai:gpt-4o-mini", "-P", "100"],
+    )
+    assert res.exit_code != 0
+
+    # Create a valid group with explicit priorities
+    res = runner.invoke(
+        app,
+        [
+            "group",
+            "create",
+            "smart",
+            "openai:gpt-4o-mini",
+            "anthropic:claude-opus-4-1",
+            "-P",
+            "50",
+            "-P",
+            "100",
+            "--description",
+            "Primary Claude with GPT fallback",
+        ],
+    )
+    assert res.exit_code == 0
+    assert "smart" in res.stdout
+
+    # List & show group
+    res = runner.invoke(app, ["group", "list"])
+    assert res.exit_code == 0
+    assert "smart" in res.stdout
+    assert "anthropic:claude-opus-4-1" in res.stdout
+
+    res = runner.invoke(app, ["group", "show", "smart", "--json"])
+    assert res.exit_code == 0
+    assert '"priority": 100' in res.stdout
+    assert '"priority": 50' in res.stdout
+
+    # Cannot remove a model when only 2 models remain
+    res = runner.invoke(app, ["group", "remove-model", "smart", "openai:gpt-4o-mini"])
+    assert res.exit_code != 0
+
+    # Add a 3rd model, update priority, then remove a model
+    res = runner.invoke(app, ["group", "add-model", "smart", "ollama:llama3.2", "-P", "10"])
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["group", "set-priority", "smart", "ollama:llama3.2", "75"])
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["group", "remove-model", "smart", "openai:gpt-4o-mini"])
+    assert res.exit_code == 0
+
+    # `models` command displays the group
+    res = runner.invoke(app, ["models"])
+    assert res.exit_code == 0
+    assert "smart" in res.stdout
+    assert "failover" in res.stdout
+
+    # Alias cannot shadow an existing group name
+    res = runner.invoke(app, ["alias", "set", "smart", "openai:gpt-4o"])
+    assert res.exit_code != 0
+
+    # Remove the group
+    res = runner.invoke(app, ["group", "remove", "smart"])
+    assert res.exit_code == 0
+
+    res = runner.invoke(app, ["group", "show", "smart"])
+    assert res.exit_code != 0
+
+
 def test_background_daemon_start_health_reload_and_stop(monkeypatch, tmp_path):
     monkeypatch.setenv("MODELDRIVE_HOME", str(tmp_path))
     port = _free_port()

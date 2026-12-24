@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,9 +18,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from modeldrive import __version__
 from modeldrive.config import ApiMode, ModeldriveConfig, ensure_config, load_config
-from modeldrive.models import make_id
+from modeldrive.models import CanonicalRequest, CanonicalResponse, CanonicalStreamChunk, make_id
 from modeldrive.providers import ProviderClient, UpstreamError
-from modeldrive.router import RoutingError, resolve_model
+from modeldrive.router import ResolvedRoute, ResolvedTarget, RoutingError, resolve_target
+
+logger = logging.getLogger("modeldrive.server")
 from modeldrive.translators import (
     anthropic_messages_to_canonical,
     canonical_stream_to_anthropic_sse,
@@ -103,10 +107,176 @@ def _check_local_auth(request: Request, config: ModeldriveConfig) -> bool:
     return False
 
 
+def _response_headers(
+    route: ResolvedRoute,
+    target: ResolvedTarget,
+    fallback_count: int = 0,
+    *,
+    streaming: bool = False,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if streaming:
+        headers["Cache-Control"] = "no-cache"
+        headers["Connection"] = "keep-alive"
+    headers["X-Modeldrive-Provider"] = route.provider.name
+    headers["X-Modeldrive-Upstream-Model"] = route.upstream_model
+    if target.is_group and target.group_name:
+        headers["X-Modeldrive-Group"] = target.group_name
+        headers["X-Modeldrive-Fallback-Count"] = str(fallback_count)
+    return headers
+
+
+def _format_group_failure(
+    target: ResolvedTarget,
+    failures: list[tuple[ResolvedRoute, UpstreamError]],
+) -> UpstreamError:
+    parts: list[str] = list(target.skipped_errors)
+    for route, exc in failures:
+        prio = f"priority {route.priority}" if route.priority is not None else "fallback"
+        parts.append(f"{route.canonical_id} ({prio}): {exc.message}")
+    last_status = failures[-1][1].status_code if failures else 502
+    last_provider = failures[-1][0].provider.name if failures else ""
+    summary = f"All models in group '{target.group_name}' failed: " + "; ".join(parts)
+    return UpstreamError(summary, status_code=last_status, provider=last_provider)
+
+
+async def _execute_chat_with_failover(
+    runtime: ServerRuntime,
+    target: ResolvedTarget,
+    base_req: CanonicalRequest,
+) -> tuple[CanonicalResponse, ResolvedRoute, int]:
+    """Execute a non-streaming chat request, failing over down a group's priority list on error."""
+    failures: list[tuple[ResolvedRoute, UpstreamError]] = []
+    for route in target.routes:
+        candidate_req = base_req.model_copy(
+            update={
+                "provider_name": route.provider.name,
+                "upstream_model": route.upstream_model,
+            }
+        )
+        try:
+            resp = await runtime.client.chat(candidate_req, route.provider)
+            runtime.record_request(route.provider.name)
+            fallback_count = len(target.skipped_errors) + len(failures)
+            return resp, route, fallback_count
+        except UpstreamError as exc:
+            failures.append((route, exc))
+            if target.is_group:
+                logger.warning(
+                    "Model group '%s': candidate '%s' (priority=%s) failed (%s): %s",
+                    target.group_name,
+                    route.canonical_id,
+                    route.priority,
+                    exc.status_code,
+                    exc.message,
+                )
+
+    runtime.record_request(target.primary.provider.name)
+    if target.is_group:
+        raise _format_group_failure(target, failures)
+    raise failures[0][1]
+
+
+async def _execute_stream_with_failover(
+    runtime: ServerRuntime,
+    target: ResolvedTarget,
+    base_req: CanonicalRequest,
+) -> tuple[AsyncIterator[CanonicalStreamChunk], CanonicalRequest, ResolvedRoute, int]:
+    """Start a streaming chat request, failing over to lower-priority models if startup/first chunk fails."""
+    failures: list[tuple[ResolvedRoute, UpstreamError]] = []
+    for route in target.routes:
+        candidate_req = base_req.model_copy(
+            update={
+                "provider_name": route.provider.name,
+                "upstream_model": route.upstream_model,
+            }
+        )
+        upstream_stream = runtime.client.stream_chat(candidate_req, route.provider)
+        first_iter = upstream_stream.__aiter__()
+        try:
+            try:
+                first_chunk = await first_iter.__anext__()
+            except StopAsyncIteration:
+                first_chunk = None
+
+            async def _chained(
+                first: CanonicalStreamChunk | None = first_chunk,
+                rest: AsyncIterator[CanonicalStreamChunk] = first_iter,
+            ) -> AsyncIterator[CanonicalStreamChunk]:
+                if first is not None:
+                    yield first
+                async for item in rest:
+                    yield item
+
+            runtime.record_request(route.provider.name)
+            fallback_count = len(target.skipped_errors) + len(failures)
+            return _chained(), candidate_req, route, fallback_count
+        except UpstreamError as exc:
+            aclose = getattr(upstream_stream, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+            failures.append((route, exc))
+            if target.is_group:
+                logger.warning(
+                    "Model group '%s' (stream): candidate '%s' (priority=%s) failed (%s): %s",
+                    target.group_name,
+                    route.canonical_id,
+                    route.priority,
+                    exc.status_code,
+                    exc.message,
+                )
+
+    runtime.record_request(target.primary.provider.name)
+    if target.is_group:
+        raise _format_group_failure(target, failures)
+    raise failures[0][1]
+
+
+async def _execute_embeddings_with_failover(
+    runtime: ServerRuntime,
+    target: ResolvedTarget,
+    inp: Any,
+    extra: dict[str, Any],
+) -> tuple[dict[str, Any], ResolvedRoute, int]:
+    """Execute an embeddings request with priority group failover."""
+    failures: list[tuple[ResolvedRoute, UpstreamError]] = []
+    for route in target.routes:
+        try:
+            result = await runtime.client.embeddings(
+                upstream_model=route.upstream_model,
+                requested_model=target.requested_model,
+                inp=inp,
+                provider=route.provider,
+                extra=extra,
+            )
+            runtime.record_request(route.provider.name)
+            fallback_count = len(target.skipped_errors) + len(failures)
+            return result, route, fallback_count
+        except UpstreamError as exc:
+            failures.append((route, exc))
+            if target.is_group:
+                logger.warning(
+                    "Model group '%s' (embeddings): candidate '%s' (priority=%s) failed (%s): %s",
+                    target.group_name,
+                    route.canonical_id,
+                    route.priority,
+                    exc.status_code,
+                    exc.message,
+                )
+
+    runtime.record_request(target.primary.provider.name)
+    if target.is_group:
+        raise _format_group_failure(target, failures)
+    raise failures[0][1]
+
+
 async def _collect_all_models(
     runtime: ServerRuntime, refresh: bool = False
 ) -> list[dict[str, Any]]:
-    """Collect `provider:model` entries across all enabled providers plus aliases."""
+    """Collect `provider:model` entries across all enabled providers plus aliases and model groups."""
     cfg = runtime.config
     items: list[dict[str, Any]] = []
     now = int(time.time())
@@ -146,6 +316,25 @@ async def _collect_all_models(
                 "created": now,
                 "owned_by": "modeldrive-alias",
                 "alias_target": target,
+            }
+        )
+
+    for group_name, group in cfg.groups.items():
+        ordered = group.ordered_models()
+        items.append(
+            {
+                "id": group_name,
+                "object": "model",
+                "created": now,
+                "owned_by": "modeldrive-group",
+                "group": {
+                    "name": group.name,
+                    "description": group.description,
+                    "models": [
+                        {"model": e.model, "priority": e.priority}
+                        for e in ordered
+                    ],
+                },
             }
         )
 
@@ -232,6 +421,7 @@ def create_app(
                 "chat": f"{custom_prefix}/chat",
                 "models": f"{custom_prefix}/models",
                 "providers": f"{custom_prefix}/providers",
+                "groups": f"{custom_prefix}/groups",
                 "status": f"{custom_prefix}/status",
                 "reload": f"{custom_prefix}/reload",
             }
@@ -272,14 +462,14 @@ def create_app(
             if not _check_local_auth(request, runtime.config):
                 return _openai_error("Invalid or missing API key.", 401, "authentication_error")
             try:
-                route = resolve_model(model_id, runtime.config)
+                target = resolve_target(model_id, runtime.config)
             except RoutingError as exc:
                 return _openai_error(str(exc), exc.status_code)
             return {
-                "id": route.requested_model,
+                "id": target.requested_model,
                 "object": "model",
                 "created": int(time.time()),
-                "owned_by": route.provider.name,
+                "owned_by": "modeldrive-group" if target.is_group else target.primary.provider.name,
             }
 
         @app.post("/v1/chat/completions")
@@ -292,58 +482,40 @@ def create_app(
                 return _openai_error("Request body must be valid JSON.", 400)
 
             try:
-                route = resolve_model(body.get("model", ""), runtime.config)
-                canonical_req = openai_chat_to_canonical(body, route)
+                target = resolve_target(body.get("model", ""), runtime.config)
+                canonical_req = openai_chat_to_canonical(body, target.primary)
             except RoutingError as exc:
                 return _openai_error(str(exc), exc.status_code)
             except Exception as exc:
                 return _openai_error(f"Invalid request payload: {exc}", 400)
 
-            runtime.record_request(route.provider.name)
-
             if canonical_req.stream:
                 try:
-                    upstream_stream = runtime.client.stream_chat(canonical_req, route.provider)
-                    # Peek/wrap so connection errors before first chunk return proper status
-                    first_iter = upstream_stream.__aiter__()
-                    try:
-                        first_chunk = await first_iter.__anext__()
-                    except StopAsyncIteration:
-                        first_chunk = None
-
-                    async def _chained():
-                        if first_chunk is not None:
-                            yield first_chunk
-                        async for item in first_iter:
-                            yield item
-
-                    sse = canonical_stream_to_openai_sse(
-                        _chained(), model=canonical_req.requested_model
-                    )
-                    return StreamingResponse(
-                        sse,
-                        media_type="text/event-stream",
-                        headers={
-                            "Cache-Control": "no-cache",
-                            "Connection": "keep-alive",
-                            "X-Modeldrive-Provider": route.provider.name,
-                            "X-Modeldrive-Upstream-Model": route.upstream_model,
-                        },
+                    stream, active_req, route, fallback_count = await _execute_stream_with_failover(
+                        runtime, target, canonical_req
                     )
                 except UpstreamError as exc:
                     return _openai_error(exc.message, exc.status_code, "upstream_error")
 
+                sse = canonical_stream_to_openai_sse(
+                    stream, model=active_req.requested_model
+                )
+                return StreamingResponse(
+                    sse,
+                    media_type="text/event-stream",
+                    headers=_response_headers(route, target, fallback_count, streaming=True),
+                )
+
             try:
-                canonical_resp = await runtime.client.chat(canonical_req, route.provider)
+                canonical_resp, route, fallback_count = await _execute_chat_with_failover(
+                    runtime, target, canonical_req
+                )
             except UpstreamError as exc:
                 return _openai_error(exc.message, exc.status_code, "upstream_error")
 
             return JSONResponse(
                 content=canonical_to_openai_response(canonical_resp),
-                headers={
-                    "X-Modeldrive-Provider": route.provider.name,
-                    "X-Modeldrive-Upstream-Model": route.upstream_model,
-                },
+                headers=_response_headers(route, target, fallback_count),
             )
 
         @app.post("/v1/completions")
@@ -369,36 +541,40 @@ def create_app(
                 "stream": False,
             }
             try:
-                route = resolve_model(chat_body["model"], runtime.config)
-                canonical_req = openai_chat_to_canonical(chat_body, route)
+                target = resolve_target(chat_body["model"], runtime.config)
+                canonical_req = openai_chat_to_canonical(chat_body, target.primary)
             except RoutingError as exc:
                 return _openai_error(str(exc), exc.status_code)
 
-            runtime.record_request(route.provider.name)
             try:
-                canonical_resp = await runtime.client.chat(canonical_req, route.provider)
+                canonical_resp, route, fallback_count = await _execute_chat_with_failover(
+                    runtime, target, canonical_req
+                )
             except UpstreamError as exc:
                 return _openai_error(exc.message, exc.status_code, "upstream_error")
 
-            return {
-                "id": make_id("cmpl"),
-                "object": "text_completion",
-                "created": canonical_resp.created,
-                "model": canonical_resp.model,
-                "choices": [
-                    {
-                        "text": canonical_resp.content,
-                        "index": 0,
-                        "logprobs": None,
-                        "finish_reason": canonical_resp.finish_reason,
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": canonical_resp.usage.prompt_tokens,
-                    "completion_tokens": canonical_resp.usage.completion_tokens,
-                    "total_tokens": canonical_resp.usage.normalized_total(),
+            return JSONResponse(
+                content={
+                    "id": make_id("cmpl"),
+                    "object": "text_completion",
+                    "created": canonical_resp.created,
+                    "model": canonical_resp.model,
+                    "choices": [
+                        {
+                            "text": canonical_resp.content,
+                            "index": 0,
+                            "logprobs": None,
+                            "finish_reason": canonical_resp.finish_reason,
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": canonical_resp.usage.prompt_tokens,
+                        "completion_tokens": canonical_resp.usage.completion_tokens,
+                        "total_tokens": canonical_resp.usage.normalized_total(),
+                    },
                 },
-            }
+                headers=_response_headers(route, target, fallback_count),
+            )
 
         @app.post("/v1/embeddings")
         async def openai_embeddings(request: Request):
@@ -410,22 +586,20 @@ def create_app(
                 return _openai_error("Request body must be valid JSON.", 400)
 
             try:
-                route = resolve_model(body.get("model", ""), runtime.config)
+                target = resolve_target(body.get("model", ""), runtime.config)
             except RoutingError as exc:
                 return _openai_error(str(exc), exc.status_code)
 
-            runtime.record_request(route.provider.name)
             try:
-                result = await runtime.client.embeddings(
-                    upstream_model=route.upstream_model,
-                    requested_model=route.requested_model,
-                    inp=body.get("input"),
-                    provider=route.provider,
-                    extra=body,
+                result, route, fallback_count = await _execute_embeddings_with_failover(
+                    runtime, target, body.get("input"), body
                 )
             except UpstreamError as exc:
                 return _openai_error(exc.message, exc.status_code, "upstream_error")
-            return JSONResponse(content=result)
+            return JSONResponse(
+                content=result,
+                headers=_response_headers(route, target, fallback_count),
+            )
 
     # ------------------------------------------------------------------
     # Anthropic-Compatible API (`/v1/messages`)
@@ -443,57 +617,40 @@ def create_app(
                 return _anthropic_error("Request body must be valid JSON.", 400)
 
             try:
-                route = resolve_model(body.get("model", ""), runtime.config)
-                canonical_req = anthropic_messages_to_canonical(body, route)
+                target = resolve_target(body.get("model", ""), runtime.config)
+                canonical_req = anthropic_messages_to_canonical(body, target.primary)
             except RoutingError as exc:
                 return _anthropic_error(str(exc), exc.status_code)
             except Exception as exc:
                 return _anthropic_error(f"Invalid Anthropic request payload: {exc}", 400)
 
-            runtime.record_request(route.provider.name)
-
             if canonical_req.stream:
                 try:
-                    upstream_stream = runtime.client.stream_chat(canonical_req, route.provider)
-                    first_iter = upstream_stream.__aiter__()
-                    try:
-                        first_chunk = await first_iter.__anext__()
-                    except StopAsyncIteration:
-                        first_chunk = None
-
-                    async def _chained():
-                        if first_chunk is not None:
-                            yield first_chunk
-                        async for item in first_iter:
-                            yield item
-
-                    sse = canonical_stream_to_anthropic_sse(
-                        _chained(), model=canonical_req.requested_model
-                    )
-                    return StreamingResponse(
-                        sse,
-                        media_type="text/event-stream",
-                        headers={
-                            "Cache-Control": "no-cache",
-                            "Connection": "keep-alive",
-                            "X-Modeldrive-Provider": route.provider.name,
-                            "X-Modeldrive-Upstream-Model": route.upstream_model,
-                        },
+                    stream, active_req, route, fallback_count = await _execute_stream_with_failover(
+                        runtime, target, canonical_req
                     )
                 except UpstreamError as exc:
                     return _anthropic_error(exc.message, exc.status_code, "api_error")
 
+                sse = canonical_stream_to_anthropic_sse(
+                    stream, model=active_req.requested_model
+                )
+                return StreamingResponse(
+                    sse,
+                    media_type="text/event-stream",
+                    headers=_response_headers(route, target, fallback_count, streaming=True),
+                )
+
             try:
-                canonical_resp = await runtime.client.chat(canonical_req, route.provider)
+                canonical_resp, route, fallback_count = await _execute_chat_with_failover(
+                    runtime, target, canonical_req
+                )
             except UpstreamError as exc:
                 return _anthropic_error(exc.message, exc.status_code, "api_error")
 
             return JSONResponse(
                 content=canonical_to_anthropic_response(canonical_resp),
-                headers={
-                    "X-Modeldrive-Provider": route.provider.name,
-                    "X-Modeldrive-Upstream-Model": route.upstream_model,
-                },
+                headers=_response_headers(route, target, fallback_count),
             )
 
         @app.post("/v1/messages/count_tokens")
@@ -536,8 +693,33 @@ def create_app(
                 "providers_total": len(cfg_now.providers),
                 "providers_ready": ready,
                 "aliases": cfg_now.aliases,
+                "groups": {
+                    gname: [
+                        {"model": e.model, "priority": e.priority}
+                        for e in group.ordered_models()
+                    ]
+                    for gname, group in cfg_now.groups.items()
+                },
                 "default_provider": cfg_now.default_provider,
             }
+
+        @app.get(f"{custom_prefix}/groups")
+        async def custom_groups(request: Request):
+            if not _check_local_auth(request, runtime.config):
+                return _custom_error("Invalid or missing API key.", 401)
+            out = []
+            for group in runtime.config.groups.values():
+                out.append(
+                    {
+                        "name": group.name,
+                        "description": group.description,
+                        "models": [
+                            {"model": e.model, "priority": e.priority}
+                            for e in group.ordered_models()
+                        ],
+                    }
+                )
+            return {"groups": out, "count": len(out)}
 
         @app.get(f"{custom_prefix}/providers")
         async def custom_providers(request: Request):
@@ -578,53 +760,44 @@ def create_app(
                 return _custom_error("Request body must be valid JSON.", 400)
 
             try:
-                route = resolve_model(body.get("model", ""), runtime.config)
-                canonical_req = custom_chat_to_canonical(body, route)
+                target = resolve_target(body.get("model", ""), runtime.config)
+                canonical_req = custom_chat_to_canonical(body, target.primary)
             except RoutingError as exc:
                 return _custom_error(str(exc), exc.status_code)
             except Exception as exc:
                 return _custom_error(f"Invalid request payload: {exc}", 400)
 
-            runtime.record_request(route.provider.name)
-
             if canonical_req.stream:
                 try:
-                    upstream_stream = runtime.client.stream_chat(canonical_req, route.provider)
-                    first_iter = upstream_stream.__aiter__()
-                    try:
-                        first_chunk = await first_iter.__anext__()
-                    except StopAsyncIteration:
-                        first_chunk = None
-
-                    async def _chained():
-                        if first_chunk is not None:
-                            yield first_chunk
-                        async for item in first_iter:
-                            yield item
-
-                    sse = canonical_stream_to_custom_sse(_chained(), canonical_req)
-                    return StreamingResponse(
-                        sse,
-                        media_type="text/event-stream",
-                        headers={
-                            "Cache-Control": "no-cache",
-                            "Connection": "keep-alive",
-                            "X-Modeldrive-Provider": route.provider.name,
-                        },
+                    stream, active_req, route, fallback_count = await _execute_stream_with_failover(
+                        runtime, target, canonical_req
                     )
                 except UpstreamError as exc:
-                    return _custom_error(exc.message, exc.status_code, route.provider.name)
+                    return _custom_error(exc.message, exc.status_code, exc.provider)
+
+                sse = canonical_stream_to_custom_sse(stream, active_req)
+                return StreamingResponse(
+                    sse,
+                    media_type="text/event-stream",
+                    headers=_response_headers(route, target, fallback_count, streaming=True),
+                )
 
             started = time.perf_counter()
             try:
-                canonical_resp = await runtime.client.chat(canonical_req, route.provider)
+                canonical_resp, route, fallback_count = await _execute_chat_with_failover(
+                    runtime, target, canonical_req
+                )
             except UpstreamError as exc:
-                return _custom_error(exc.message, exc.status_code, route.provider.name)
+                return _custom_error(exc.message, exc.status_code, exc.provider)
 
             latency_ms = (time.perf_counter() - started) * 1000
+            payload = canonical_to_custom_response(canonical_resp, latency_ms)
+            if target.is_group and target.group_name:
+                payload["group"] = target.group_name
+                payload["fallback_count"] = fallback_count
             return JSONResponse(
-                content=canonical_to_custom_response(canonical_resp, latency_ms),
-                headers={"X-Modeldrive-Provider": route.provider.name},
+                content=payload,
+                headers=_response_headers(route, target, fallback_count),
             )
 
         @app.post(f"{custom_prefix}/reload")
@@ -636,6 +809,7 @@ def create_app(
                 "status": "reloaded",
                 "providers": len(runtime.config.providers),
                 "aliases": len(runtime.config.aliases),
+                "groups": len(runtime.config.groups),
             }
 
     return app
